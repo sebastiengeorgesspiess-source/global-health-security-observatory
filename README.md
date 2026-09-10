@@ -1,4 +1,8 @@
-# Global Pathogen & Health Security Observatory 3.1.0
+# Global Pathogen & Health Security Observatory 3.3.0
+
+## 10 September 2026 · 3.3.0
+
+See [the dated release notes](RELEASE-20260910.md) for the reviewed changes and verification. Zenodo archival updates are pending; existing DOI links identify their older archived versions, not this source update.
 
 An open-evidence health-security dashboard by Sebastien Spiess.
 

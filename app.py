@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import json
+import csv
+import io
 import hashlib
 import os
 import re
@@ -11,6 +13,7 @@ from html import unescape
 from pathlib import Path
 
 import requests
+from financial import fetch_financial, SOURCE as FINANCIAL_SOURCE, CODE as FINANCIAL_CODE
 from flask import Flask, Response, jsonify, render_template, request, abort
 
 BASE = Path(__file__).resolve().parent
@@ -18,6 +21,7 @@ CACHE = BASE / "data" / "health-security.json"
 HEAT = Path("/var/www/worldmonitor/hfo/raw_data/climate/cckp_cmip6_hd35.json")
 RELEASE = BASE / "data" / "release.json"
 METHODS = BASE / "data" / "methods.md"
+REFRESH_STATE = BASE / "data" / "refresh-state.json"
 app = Flask(__name__)
 lock = threading.Lock()
 
@@ -76,8 +80,10 @@ def fetch_countries():
 
 
 def fetch_indicator(code):
-    url = f"https://api.worldbank.org/v2/country/all/indicator/{code}?format=json&per_page=20000&date=2010:2025"
+    url = f"https://api.worldbank.org/v2/country/all/indicator/{code}?format=json&per_page=20000&date=2010:{datetime.now(timezone.utc).year}"
     payload = get_json(url, 55)
+    if not isinstance(payload,list) or len(payload)<2 or not isinstance(payload[1],list) or not payload[1]:
+        raise ValueError('No valid indicator records returned')
     latest, timelines = {}, {}
     for row in payload[1] if len(payload) > 1 else []:
         iso3, value = row.get("countryiso3code"), row.get("value")
@@ -129,20 +135,44 @@ def median(values):
 
 
 def build_payload():
+    previous=json.loads(CACHE.read_text(encoding='utf-8')) if CACHE.exists() else {}
     countries = fetch_countries()
     source_state = []
     for key, (code, label, unit) in INDICATORS.items():
-        values = fetch_indicator(code)
+        prior=next((x for x in previous.get('indicators',[]) if x['id']==code),{})
+        try:
+            values = fetch_indicator(code)
+            if not values: raise ValueError('Empty indicator series')
+            state='online'; success=datetime.now(timezone.utc).isoformat()
+        except Exception:
+            values={c['iso3']:c['values'][key] for c in previous.get('countries',[]) if key in c['values']}
+            state='cached' if values else 'unavailable'; success=prior.get('last_success',previous.get('generated_at')) if values else None
         for iso3, item in values.items():
             if iso3 in countries:
                 countries[iso3]["values"][key] = item
-        source_state.append({"id": code, "label": label, "unit": unit, "records": len(values), "status": "online"})
+        source_state.append({"id": code, "label": label, "unit": unit, "records":sum(iso in countries for iso in values), "status":state,'last_success':success,'source_url':f'https://api.worldbank.org/v2/country/all/indicator/{code}?format=json&per_page=20000&date=2010:{datetime.now(timezone.utc).year}'})
+    try:
+        financial = fetch_financial()
+        state, success = 'online', datetime.now(timezone.utc).isoformat()
+    except Exception:
+        financial = {c['iso3']: c['values']['financial'] for c in previous.get('countries', []) if 'financial' in c['values']}
+        prior = next((x for x in previous.get('indicators', []) if x['id'] == FINANCIAL_CODE), {})
+        state, success = ('cached' if financial else 'unavailable'), prior.get('last_success')
+    for iso, value in financial.items():
+        if iso in countries: countries[iso]['values']['financial'] = value
+    source_state.append({'id': FINANCIAL_CODE, 'label': 'Financial hardship from health payments · WHO 2025 definition', 'unit': '% of population', 'records': sum(iso in countries for iso in financial), 'status': state, 'last_success': success, 'source_url': FINANCIAL_SOURCE})
     heat_records = add_heat_context(countries)
     source_state.append({"id": "CCKP.CMIP6.HD35.SSP245.2050", "label": "Extreme heat days",
                          "unit": "days/year", "records": heat_records, "status": "versioned local artifact"})
-    notices = fetch_who_notices()
+    try:
+        notices = fetch_who_notices()
+        if not notices: raise ValueError('Empty WHO notice feed')
+        notice_status={'status':'online','last_success':datetime.now(timezone.utc).isoformat()}
+    except Exception:
+        notices=previous.get('notices',[])
+        notice_status={'status':'cached' if notices else 'unavailable','last_success':previous.get('notice_status',{}).get('last_success',previous.get('generated_at'))}
     country_rows = list(countries.values())
-    observed_keys = list(INDICATORS)
+    observed_keys = list(INDICATORS) + ['financial']
     for country in country_rows:
         available = [country["values"][key] for key in observed_keys if key in country["values"]]
         years = [item["year"] for item in available]
@@ -167,7 +197,8 @@ def build_payload():
     }
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "classification": "Official observed indicators and official outbreak notices",
+        "classification": "Official reported/modelled indicators, WHO notices and separate climate projections",
+        'notice_status':notice_status,
         "summary": summary, "countries": country_rows, "notices": notices,
         "indicators": source_state,
         "framework": {
@@ -187,7 +218,7 @@ def build_payload():
                 "source": "https://www.who.int/publications/i/item/B09585"},
         "sources": [
             {"name": "WHO Disease Outbreak News", "url": "https://www.who.int/emergencies/disease-outbreak-news", "role": "Official outbreak notices"},
-            {"name": "World Bank Indicators API", "url": "https://api.worldbank.org/", "role": "Country health-system and immunization context"},
+            {"name": "World Bank indicator documentation", "url": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation", "role": "Country health-system and immunization context"},
             {"name": "WHO Global Health Observatory", "url": "https://www.who.int/data/gho", "role": "Indicator definitions and global health evidence"}
             ,{"name": "WHO GLASS AMR Dashboard", "url": "https://data.who.int/dashboards/amr", "role": "Official AMR and antimicrobial-use surveillance context"}
             ,{"name": "World Bank CCKP CMIP6", "url": "https://climateknowledgeportal.worldbank.org/", "role": "Extreme-heat scenario context; not disease suitability"}
@@ -205,6 +236,7 @@ def refresh():
         temporary = CACHE.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(temporary, CACHE)
+        REFRESH_STATE.write_text(json.dumps({'last_attempt':payload['generated_at'],'status':'completed'}))
         return payload
 
 
@@ -239,13 +271,18 @@ def api_refresh():
     try:
         return jsonify(refresh())
     except Exception as error:
+        REFRESH_STATE.parent.mkdir(parents=True,exist_ok=True)
+        REFRESH_STATE.write_text(json.dumps({'last_attempt':datetime.now(timezone.utc).isoformat(),'status':'failed'}))
         return jsonify({"status": "degraded", "error": str(error), "cached": CACHE.exists()}), 502
 
 
 @app.get("/api/health")
 def health():
     payload = load()
-    return jsonify({"status": "ok", "updated_at": payload["generated_at"], "countries": len(payload["countries"]), "notices": len(payload["notices"])})
+    age=(datetime.now(timezone.utc)-datetime.fromisoformat(payload['generated_at'])).total_seconds()
+    state=json.loads(REFRESH_STATE.read_text()) if REFRESH_STATE.exists() else {}
+    failed=state.get('status')=='failed' or any(x['status'] in ('cached','unavailable') for x in payload['indicators']) or payload.get('notice_status',{}).get('status') in ('cached','unavailable')
+    return jsonify({"status": "degraded" if failed or age>12*3600 else 'ok', 'stale':age>12*3600,'refresh':state,"updated_at": payload["generated_at"], "countries": len(payload["countries"]), "notices": len(payload["notices"])})
 
 
 @app.get("/api/export.json")
@@ -266,13 +303,15 @@ def country_csv(iso3):
     country = next((c for c in load()["countries"] if c["iso3"] == iso3.upper()), None)
     if not country:
         abort(404)
-    rows = ["indicator,value,year,unit"]
+    output=io.StringIO();writer=csv.writer(output);writer.writerow(['indicator','value','year','unit'])
     units = {key: spec[2] for key, spec in INDICATORS.items()}
     units["heat2050"] = "days/year"
+    units['financial'] = '% of population (WHO 2025 definition)'
     for key, value in sorted(country["values"].items()):
-        rows.append(f'{key},{value.get("value", "")},{value.get("year", "")},{units.get(key, "")}')
-    return Response("\n".join(rows) + "\n", mimetype="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="health_{iso3.upper()}.csv"'})
+        writer.writerow([key,value.get('value',''),value.get('year',''),units.get(key,'')])
+    return Response(output.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="health_{iso3.upper()}.csv"',
+                             "Cache-Control": "no-store, max-age=0"})
 
 
 @app.get("/api/evidence")
@@ -283,10 +322,10 @@ def evidence():
     for item in payload["indicators"]:
         key = next((key for key, spec in INDICATORS.items() if spec[0] == item["id"]), "heat2050")
         registry.append({**item, "classification": INDICATOR_KIND.get(key, "reported/modelled official indicator"),
-                         "temporal_coverage_requested": "2010–2025" if key != "heat2050" else "2040–2059 midpoint labelled 2050",
+                         "temporal_coverage_requested": f"2010–{datetime.now(timezone.utc).year}" if key != "heat2050" else "2040–2059 midpoint labelled 2050",
                          "spatial_resolution": "country/territory", "missing_values": "retained; never zero-filled",
                          "transformation": "latest non-missing value plus country-year timeline; rounded to 2 decimals" if key != "heat2050" else "multi-model median with P10–P90 retained",
-                         "source_url": "https://api.worldbank.org/" if key != "heat2050" else "https://climateknowledgeportal.worldbank.org/"})
+                         "source_url": item.get('source_url',f'https://data.worldbank.org/indicator/{item["id"]}') if key != "heat2050" else "https://climateknowledgeportal.worldbank.org/"})
     return jsonify({"schema": "one-health-evidence-2.0", "generated_at": payload["generated_at"],
                     "artifact": {"path": "health-security.json", "sha256": artifact_hash},
                     "principles": ["No outbreak prediction", "No causal inference from spatial overlap",
@@ -301,6 +340,10 @@ def release():
     if not RELEASE.exists():
         abort(503)
     return jsonify(json.loads(RELEASE.read_text(encoding="utf-8")))
+
+@app.get('/api/changelog')
+def current_changelog():
+    return jsonify(version='3.3.0',released='2026-09-10',changes=['WHO 2025 financial-hardship national survey totals, source years and failure fallback; no mixing with the retired definition','Neutral indicator bands, explicitly sourced annual PM2.5 guideline, first-dose measles distinction','Shared country-comparison chart scales and visible missing/historical data','Maximum-30 WHO notice count labelled accurately','Dynamic data-request year, per-indicator fallback and refresh-failure status','Standards-compliant country CSV exports and direct source URLs','Reader-friendly English terminology and current WHO financial-protection reference','Archived DOI release remains unchanged'])
 
 
 @app.get("/api/citation.bib")
