@@ -1,5 +1,11 @@
 # Global Pathogen & Health Security Observatory 3.3.0
 
+## Browser interface · 24 December 2026
+
+Search and group WHO notices, inspect a country profile, and compare two countries using common reporting years.
+
+See the [interface code and integration notes](interface/README.md) or [open the website](https://sebastienspiess.ch/health/). This source update is separate from the dated research releases below. It does not include a dataset or change the archived methodology.
+
 ## How should a surveillance count be read?
 
 A notice counts a publication. To interpret it, check the reporting source and the limit attached to its evidence class. On a narrow screen, each row now keeps its class, description and interpretation together.
